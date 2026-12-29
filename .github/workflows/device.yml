@@ -5,7 +5,7 @@ permissions: {}
 jobs:
   build:
     if: github.repository == 'lirasemurai/model2-ios-builder' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.repository.private == false
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - name: Verify iPhone toolchain
@@ -25,9 +25,9 @@ jobs:
           cd "$RUNNER_TEMP"
           exec >fetch.log 2>&1
           test "$(gh api repos/lirasemurai/daytona-roms --jq .private)" = true
-          gh api repos/lirasemurai/daytona-roms/zipball/a171824ed35d900757a5d126d7783f5c2557887a > inputs.zip
+          gh api repos/lirasemurai/daytona-roms/zipball/aa0c0ea84a77edfdb3fd05ae4d4d8e612b810b64 > inputs.zip
           unzip -p inputs.zip '*/device.zip' > kit.zip
-          echo '9f39c9484b2e065ca67a2ca58f8a2959e3260395e27b0f98de7a530bde9fa5b6  kit.zip' | shasum -a 256 -c -
+          echo 'd18f5273d09b00bce083da6424f4ae026b04de193c2468570665583c87b9e5fd  kit.zip' | shasum -a 256 -c -
           unzip -q kit.zip
 
       - name: Verify iOS toolchain dependencies
