@@ -6,7 +6,13 @@ jobs:
   build:
     if: github.repository == 'lirasemurai/model2-ios-builder' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.repository.private == false
     runs-on: macos-15-intel
-    timeout-minutes: 90
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        game: [daytona, srallyc]
+    env:
+      GAME: ${{ matrix.game }}
     steps:
       - name: Verify iPhone toolchain
         run: |
@@ -21,13 +27,14 @@ jobs:
           cd "$RUNNER_TEMP"
           exec >fetch.log 2>&1
           test "$(gh api repos/lirasemurai/daytona-roms --jq .private)" = true
-          gh api repos/lirasemurai/daytona-roms/zipball/98d648f89023cdeea7a0c443f384721ed4c9af4b > inputs.zip
+          gh api repos/lirasemurai/daytona-roms/zipball/23793e24a5824d17ff916289202212cc28bce262 > inputs.zip
           unzip -p inputs.zip '*/Model2-iOS.zip' > kit.zip
           echo 'b27f4c1f3f2250f48f132e6e8253f81e4e953d88ec0b58d76b90e49edcd671e3  kit.zip' | shasum -a 256 -c -
           unzip -q kit.zip
-      - name: Compile and check both unsigned apps
+      - name: Compile and check unsigned app
         run: |
           cd "$RUNNER_TEMP/Model2-iOS"
+          sed -i '' "s/for game in daytona srallyc/for game in $GAME/" Build.command
           bash Build.command > "$RUNNER_TEMP/compile.log" 2>&1
       - name: Save private draft
         if: success() || failure()
@@ -45,5 +52,5 @@ jobs:
             file="Model2-iOS/$game-unsigned.ipa"
             if test -s "$file"; then files+=("$file"); fi
           done
-          gh release create "model2-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -R "$repo" --draft --title "Model 2 iPhone $GITHUB_RUN_ID" --notes "Private build results" "${files[@]}"
-          test "${#files[@]}" = 3
+          gh release create "model2-$GAME-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -R "$repo" --draft --title "Model 2 $GAME $GITHUB_RUN_ID" --notes "Private build results" "${files[@]}"
+          test "${#files[@]}" = 2
