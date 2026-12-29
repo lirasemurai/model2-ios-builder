@@ -5,7 +5,7 @@ permissions: {}
 jobs:
   build:
     if: github.repository == 'lirasemurai/model2-ios-builder' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.repository.private == false
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - name: Verify iPhone toolchain
