@@ -1,0 +1,49 @@
+name: Model 2 iPhone
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build:
+    if: github.repository == 'lirasemurai/model2-ios-builder' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Verify iPhone toolchain
+        run: |
+          xcrun --sdk iphoneos --show-sdk-version
+          cmake --version
+      - name: Load verified private inputs
+        env:
+          GH_TOKEN: ${{ secrets.MODEL2_PRIVATE_TOKEN }}
+        run: |
+          set -eu
+          test -n "$GH_TOKEN" || { echo "Private access is not configured"; exit 1; }
+          cd "$RUNNER_TEMP"
+          exec >fetch.log 2>&1
+          test "$(gh api repos/lirasemurai/daytona-roms --jq .private)" = true
+          gh api repos/lirasemurai/daytona-roms/zipball/98d648f89023cdeea7a0c443f384721ed4c9af4b > inputs.zip
+          unzip -p inputs.zip '*/Model2-iOS.zip' > kit.zip
+          echo 'b27f4c1f3f2250f48f132e6e8253f81e4e953d88ec0b58d76b90e49edcd671e3  kit.zip' | shasum -a 256 -c -
+          unzip -q kit.zip
+      - name: Compile and check both unsigned apps
+        run: |
+          cd "$RUNNER_TEMP/Model2-iOS"
+          bash Build.command > "$RUNNER_TEMP/compile.log" 2>&1
+      - name: Save private draft
+        if: success() || failure()
+        env:
+          GH_TOKEN: ${{ secrets.MODEL2_PRIVATE_TOKEN }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          test -f compile.log || exit 1
+          exec >deliver.log 2>&1
+          repo=lirasemurai/daytona-roms
+          test "$(gh api "repos/$repo" --jq .private)" = true
+          files=(compile.log)
+          for game in daytona srallyc; do
+            file="Model2-iOS/$game-unsigned.ipa"
+            if test -s "$file"; then files+=("$file"); fi
+          done
+          gh release create "model2-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -R "$repo" --draft --title "Model 2 iPhone $GITHUB_RUN_ID" --notes "Private build results" "${files[@]}"
+          test "${#files[@]}" = 3
