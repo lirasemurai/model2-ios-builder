@@ -1,0 +1,57 @@
+name: ARM64 device build
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build:
+    if: github.repository == 'lirasemurai/model2-ios-builder' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Verify iPhone toolchain
+        run: |
+          command -v ninja || brew install ninja
+          xcrun --sdk iphoneos --show-sdk-version
+          cmake --version
+      - name: Load verified private inputs
+        env:
+          GH_TOKEN: ${{ secrets.MODEL2_PRIVATE_TOKEN }}
+        run: |
+          set -eu
+          test -n "$GH_TOKEN" || { echo "Private access is not configured"; exit 1; }
+          cd "$RUNNER_TEMP"
+          exec >fetch.log 2>&1
+          test "$(gh api repos/lirasemurai/daytona-roms --jq .private)" = true
+          gh api repos/lirasemurai/daytona-roms/zipball/213e3760f05b9e41ccef78bab82605fd5177e9bd > inputs.zip
+          unzip -p inputs.zip '*/device.zip' > kit.zip
+          echo 'f85812a739e3c06138997824fd74d77760de2af0f1bf81e960099a9c97a5d33d  kit.zip' | shasum -a 256 -c -
+          unzip -q kit.zip
+
+      - name: Verify iOS toolchain dependencies
+        run: |
+          cd "$RUNNER_TEMP"
+          (bash ci/sdk.sh && bash ci/runtime.sh) >compile.log 2>&1
+      - name: Compile ARM64 and link Metal
+        run: |
+          cd "$RUNNER_TEMP"
+          PORT_INPUTS=inputs JOBS=4 bash ci/build.sh >>compile.log 2>&1
+      - name: Validate and package
+        run: |
+          cd "$RUNNER_TEMP"
+          python3 ci/package.py >>compile.log 2>&1
+      - name: Deliver private results
+        if: success() || failure()
+        env:
+          GH_TOKEN: ${{ secrets.MODEL2_PRIVATE_TOKEN }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          test -f compile.log
+          exec >deliver.log 2>&1
+          repo=lirasemurai/daytona-roms
+          test "$(gh api "repos/$repo" --jq .private)" = true
+          files=(compile.log)
+          for file in dist/*.ipa; do
+            if test -s "$file"; then files+=("$file"); fi
+          done
+          gh release create "arm-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -R "$repo" --draft --title "Device build $GITHUB_RUN_ID" --notes "Private build results" "${files[@]}"
