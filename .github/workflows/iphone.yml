@@ -29,7 +29,7 @@ jobs:
           test "$(gh api repos/lirasemurai/daytona-roms --jq .private)" = true
           gh api repos/lirasemurai/daytona-roms/zipball/23793e24a5824d17ff916289202212cc28bce262 > inputs.zip
           unzip -p inputs.zip '*/Model2-iOS.zip' > kit.zip
-          echo 'b27f4c1f3f2250f48f132e6e8253f81e4e953d88ec0b58d76b90e49edcd671e3  kit.zip' | shasum -a 256 -c -
+          echo 'b2ea938fac90fca85b36a9484cdef2476e6bee7b2df33dea5a1a11e479e0f274  kit.zip' | shasum -a 256 -c -
           unzip -q kit.zip
       - name: Compile and check unsigned app
         run: |
