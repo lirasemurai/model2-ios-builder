@@ -1,0 +1,36 @@
+name: Private device download
+on: workflow_dispatch
+permissions: {}
+jobs:
+  package:
+    if: github.repository == 'lirasemurai/model2-ios-builder' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Load private resources
+        env:
+          GH_TOKEN: ${{ secrets.MODEL2_PRIVATE_TOKEN }}
+        run: |
+          set -eu
+          exec >"$RUNNER_TEMP/load.log" 2>&1
+          repo=lirasemurai/daytona-roms
+          test "$(gh api repos/$repo --jq .private)" = true
+          gh api repos/$repo/zipball/4cddad26a0420f7a946c434c90e61824a8d05015 > private.zip
+          unzip -p private.zip '*/delivery.zip' > delivery.zip
+          echo '5d3081ca08988b5f6057980cd9a48ae7eaa6c495a561001663a312ce2f2b2584  delivery.zip' | sha256sum -c -
+          unzip -q delivery.zip
+          gh release download xbla-input -R "$repo" -D xbla/game
+          echo 'db2381451a15a4e537154712213a0309e9ddc33d20bdc03421d80c9939893cef  'xbla/game/* | sha256sum -c -
+      - name: Check contents against original build
+        run: |
+          exec >"$RUNNER_TEMP/check.log" 2>&1
+          python3 xbla/scripts/extract_game.py
+          python3 finish.py
+      - name: Save complete private download
+        env:
+          GH_TOKEN: ${{ secrets.MODEL2_PRIVATE_TOKEN }}
+        run: |
+          exec >"$RUNNER_TEMP/save.log" 2>&1
+          repo=lirasemurai/daytona-roms
+          test "$(gh api repos/$repo --jq .private)" = true
+          gh release create "complete-$GITHUB_RUN_ID" --draft -R "$repo" --title 'Daytona USA XBLA – Complete IPA' --notes 'Unsigned iPhone build with game data, iOS 26+.' DaytonaXBLA.ipa
