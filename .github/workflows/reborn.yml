@@ -1,0 +1,20 @@
+name: Model 2 Reborn iPhone
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build:
+    if: github.repository == 'lirasemurai/model2-ios-builder' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.repository.private == false
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - name: Check Xcode and private build access
+        env:
+          GH_TOKEN: ${{ secrets.MODEL2_PRIVATE_TOKEN }}
+        run: |
+          set -eu
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! test "$(gh api repos/lirasemurai/daytona-roms --jq '.private and .permissions.push' 2>/dev/null)" = true; then
+            echo "Private build access unavailable"
+            exit 1
+          fi
