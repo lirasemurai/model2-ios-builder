@@ -1,0 +1,143 @@
+name: iOS runtime library
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build:
+    if: github.repository == 'lirasemurai/model2-ios-builder' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.repository.private == false
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - name: Verify iPhone toolchain
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          test -d "$xcode"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          command -v ninja || brew install ninja
+          xcrun --sdk iphoneos --show-sdk-version
+          cmake --version
+      - name: Compile the open source base library
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p inputs ci/base
+          curl --retry 3 -fsSL "https://raw.githubusercontent.com/ibuhs/GRIDAutosportiOS/de7e208f91062b38fe50729f48fd3da52063438a/runtime-patches/0001-darwin-vm-region.patch" -o ci/base/0001-darwin-vm-region.patch
+          echo 'b65b0a104af899c1174e12109d8bd96f6a82366b8eaa0283f357540642f4083b  ci/base/0001-darwin-vm-region.patch' | shasum -a 256 -c -
+          curl --retry 3 -fsSL "https://raw.githubusercontent.com/ibuhs/GRIDAutosportiOS/de7e208f91062b38fe50729f48fd3da52063438a/runtime-patches/0002-ios-runtime-build.patch" -o ci/base/0002-ios-runtime-build.patch
+          echo 'c01e5f2f55126548dd709ee0cba16038ab0203289013171371a6bef459ab401c  ci/base/0002-ios-runtime-build.patch' | shasum -a 256 -c -
+          curl --retry 3 -fsSL "https://raw.githubusercontent.com/ibuhs/GRIDAutosportiOS/de7e208f91062b38fe50729f48fd3da52063438a/runtime-patches/0003-ios-metal-presentation.patch" -o ci/base/0003-ios-metal-presentation.patch
+          echo '236c45f6c552ffcbb1d6b0baef2d85233c249e040ec5392cb5c6cb0ba3572111  ci/base/0003-ios-metal-presentation.patch' | shasum -a 256 -c -
+          cat > ci/base/0004-darwin-cpp-heap.patch <<'END_FILE'
+          diff --git a/src/base/host_alloc.cpp b/src/base/host_alloc.cpp
+          index 9106ae8..0921642 100644
+          --- a/src/base/host_alloc.cpp
+          +++ b/src/base/host_alloc.cpp
+          @@ -380,7 +380,13 @@ void FailNextAllocations(u32 count) noexcept {
+           
+           void* NewBlock(size_t size, size_t align, AllocType type, bool can_throw) {
+             for (;;) {
+          -    if (void* block = AllocBlock(size, align, type)) {
+          +    // In a loaded iOS guest, libc++ can create buffers with the process allocator
+          +    // and destroy them via one of our SDK modules (or the other way round).
+          +    // For C++ operators use the same ABI as Darwin libc++: no private prefix.
+          +    void* block = type == AllocType::kRaw
+          +                      ? AllocBlock(size, align, type)
+          +                      : BackendAlloc(size ? size : 1, align);
+          +    if (block) {
+                 return block;
+               }
+               const std::new_handler handler = std::get_new_handler();
+          @@ -408,6 +414,11 @@ void DeleteBlock(void* ptr, size_t size, AllocType type) noexcept {
+             if (!ptr) {
+               return;
+             }
+          +  if (type != AllocType::kRaw) {
+          +    // Darwin posix_memalign and malloc both pair with free.
+          +    std::free(ptr);
+          +    return;
+          +  }
+             Header* header = HeaderOf(ptr);
+             if (reinterpret_cast<uintptr_t>(ptr) % kHeaderSize != 0 || header->magic != kLiveMagic) {
+               ReportError(BlockError::kForeignPointer, ptr);
+          END_FILE
+          curl --retry 3 -fsSL "https://raw.githubusercontent.com/ibuhs/GRIDAutosportiOS/de7e208f91062b38fe50729f48fd3da52063438a/runtime-patches/0004-ios-guest-memory.patch" -o ci/base/0004-ios-guest-memory.patch
+          echo 'ec965341dd91d93f8992c1f3128ae8e668516ff298febff86641ac1799523ec5  ci/base/0004-ios-guest-memory.patch' | shasum -a 256 -c -
+          cat > ci/base/0005-ios-memory-log.patch <<'END_FILE'
+          --- a/src/base/memory_posix.cpp
+          +++ b/src/base/memory_posix.cpp
+          @@ -381,6 +381,7 @@
+               close(fd);
+               return kFileMappingHandleInvalid;
+             }
+          +  REXSYS_INFO("iOS guest backing file ready ({} bytes, sparse)", length);
+             return fd;
+           #else
+             int oflag;
+          END_FILE
+          cat > ci/base/build.sh <<'END_FILE'
+          #!/bin/bash
+          set -euo pipefail
+          here=$(cd "$(dirname "$0")" && pwd)
+          inputs=$(cd "$here/../../inputs" && pwd)
+          dest="$inputs/rexglue-source/out/ios-arm64/librexbase.dylib"
+          cd "$inputs"
+          git clone --quiet --depth 1 --branch v0.13.1 https://github.com/rexglue/rexglue-sdk.git base-source
+          cd base-source
+          test "$(git rev-parse HEAD)" = 0834472ee354e10b90555019c89a921dc14369f0
+          git submodule update --init --depth 1 --jobs 4 -- thirdparty/{tomlplusplus,simde,xxHash,spdlog,imgui}
+          for file in "$here"/*.patch; do git apply "$file"; done
+          python3 "$here/only-base.py"
+          ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          cmake -S . -B build -G Ninja \
+           -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+           -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+           -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_MACOSX_BUNDLE=OFF \
+           -DCMAKE_BUILD_TYPE=Release -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF \
+           -DIconv_IS_BUILT_IN=OFF -DIconv_LIBRARY="$ios_sdk/usr/lib/libiconv.tbd" \
+           -DCMAKE_INSTALL_NAME_DIR=@rpath -DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON
+          cmake --build build --parallel 4 --target rexbase
+          lib=out/ios-arm64/librexbase.dylib
+          xcrun lipo "$lib" -verify_arch arm64
+          xcrun otool -D "$lib" | grep -Fx '@rpath/librexbase.dylib'
+          xcrun nm -gjU "$lib" > exports.txt
+          grep -Fx '__ZN3rex6memory6detail8NewBlockEmmNS1_9AllocTypeEb' exports.txt
+          grep -Fx '__ZN3rex6memory6detail11DeleteBlockEPvmNS1_9AllocTypeE' exports.txt
+          cp "$lib" "$dest"
+          END_FILE
+          cat > ci/base/only-base.py <<'END_FILE'
+          """Configure just the SDK's rexbase target and its five pinned dependencies."""
+          from pathlib import Path
+          top = Path('CMakeLists.txt')
+          src = top.read_text()
+          top.write_text(src[:src.index('add_subdirectory(src/xenos)')])
+          deps = Path('thirdparty/CMakeLists.txt')
+          s = deps.read_text()
+          deps.write_text(s[:s.index('set(REQUIRED_SUBMODULES')] +
+                          s[s.index('# tomlplusplus -'):s.index('# libmspack -')] +
+                          s[s.index('# xxHash -'):s.index('# disasm -')].rstrip() + '\n')
+          END_FILE
+          
+          cd inputs
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/ibuhs/ac3ios/eca23a965b16f45653880ccbc67d4ef51798c2e0/toolchain.tar.gz -o runtime.tar.gz
+          echo 'aa88899b26a2ab7b4d0903eca7628345b1282acc7dabdb5f81fb36a45a2f8713  runtime.tar.gz' | shasum -a 256 -c -
+          tar -xzf runtime.tar.gz
+          bash ../ci/base/build.sh
+          mkdir -p "$RUNNER_TEMP/out"
+          cp -R licenses "$RUNNER_TEMP/out/"
+          lib="$RUNNER_TEMP/out/librexbase.dylib"
+          cp rexglue-source/out/ios-arm64/librexbase.dylib "$lib"
+          otool -l "$lib" >commands.txt
+          if grep -q LC_CODE_SIGNATURE commands.txt; then codesign --remove-signature "$lib"; fi
+          strings "$lib" >strings.txt
+          grep -F 'iOS guest backing file ready' strings.txt
+          grep -F 'rexglue-memory.XXXXXX' strings.txt
+          if grep -F '_shm_open' strings.txt; then exit 1; fi
+          shasum -a 256 "$lib"
+
+      - name: Export library and licenses
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-runtime
+          path: ${{ runner.temp }}/out/
+          retention-days: 1
+          if-no-files-found: error
