@@ -36,6 +36,239 @@ jobs:
           curl -fsSL --retry 3 https://raw.githubusercontent.com/ibuhs/ac3ios/eca23a965b16f45653880ccbc67d4ef51798c2e0/toolchain.tar.gz -o runtime.tar.gz
           echo "aa88899b26a2ab7b4d0903eca7628345b1282acc7dabdb5f81fb36a45a2f8713  runtime.tar.gz" | shasum -a 256 -c -
           tar -xzf runtime.tar.gz
+          cat > RaceLayout.h <<'EOF'
+          #pragma once
+          #include <algorithm>
+          #include <cmath>
+
+          namespace race {
+          struct Rect { double x, y, w, h; };
+          struct Layout { Rect steer, brake, gas, down, up, camera, pause, toggle; };
+          // Coordinates relative to the safe landscape area. Use Model 2's 800x360
+          // design, with enough room for the original toolbar and performance readout.
+          inline Layout layout(double w, double h, double editorX) {
+            const double u = std::min(w / 800., h / 360.);
+            const double bh = std::max(44.,48*u), ph=100*u, pw=std::max(60.,w*.12);
+            const double y=h-ph-8*u, gy=y-bh-8*u;
+            const double gas=w*.98-pw, brake=gas-pw-w*.02;
+            const double tx=editorX-88.;
+            const double topX=std::max(8., std::min(132.,tx-152.));
+            const double topY=topX<130 ? 100. : 8.;
+            return {{w*.02,y,w*.34,ph},{brake,y,pw,ph},{gas,y,pw,ph},
+                    {brake,gy,pw,bh},{gas,gy,pw,bh},
+                    {topX,topY,72,44},{topX+76,topY,64,44},{tx,8,80,44}};
+          }
+          inline double steer(double x, double width) {
+            if (width <= 0.) return 0.;
+            const double v = std::clamp(x*2./width-1.,-1.,1.);
+            return std::copysign(std::max(0.,(std::abs(v)-.08)/.92),v);
+          }
+          }
+          EOF
+          cat > RacePad.inc <<'EOF'
+          // Alternate touch surface. It sends input through the existing virtual pad,
+          // so the app still owns controller discovery, connection and disconnection.
+          @interface ArcadeSteering : UIControl
+          @property(nonatomic,copy) void (^changed)(CGFloat);
+          - (void)neutral;
+          @end
+          @implementation ArcadeSteering {
+            UILabel* _caption;
+            UIView* _dot;
+            CGFloat _amount;
+          }
+          - (instancetype)initWithFrame:(CGRect)frame {
+            if ((self=[super initWithFrame:frame])) {
+              _caption=[UILabel new];
+              _caption.text=@"STEER";
+              _caption.textAlignment=NSTextAlignmentCenter;
+              _caption.textColor=UIColor.whiteColor;
+              _caption.font=[UIFont boldSystemFontOfSize:22];
+              [self addSubview:_caption];
+              _dot=[UIView new];
+              _dot.userInteractionEnabled=NO;
+              _dot.backgroundColor=UIColor.whiteColor;
+              [self addSubview:_dot];
+              self.isAccessibilityElement=YES;
+              self.accessibilityLabel=@"Steer";
+            }
+            return self;
+          }
+          - (void)layoutSubviews {
+            [super layoutSubviews];
+            _caption.frame=self.bounds;
+            CGFloat w=self.bounds.size.width,h=self.bounds.size.height;
+            _dot.bounds=CGRectMake(0,0,.12*h,.12*h);
+            _dot.center=CGPointMake(w*(.5+.45*_amount),.86*h);
+            _dot.layer.cornerRadius=.06*h;
+          }
+          - (void)readFinger:(UITouch*)touch {
+            _amount=race::steer([touch locationInView:self].x,self.bounds.size.width);
+            if (_changed) _changed(_amount);
+            [self setNeedsLayout];
+          }
+          - (void)neutral {
+            _amount=0;
+            if (_changed) _changed(0);
+            [self setNeedsLayout];
+          }
+          - (BOOL)beginTracking:(UITouch*)touch withEvent:(UIEvent*)event {
+            [self readFinger:touch];
+            return YES;
+          }
+          - (BOOL)continueTracking:(UITouch*)touch withEvent:(UIEvent*)event {
+            [self readFinger:touch];
+            return YES;
+          }
+          - (void)endTracking:(UITouch*)touch withEvent:(UIEvent*)event { [self neutral]; }
+          - (void)cancelTrackingWithEvent:(UIEvent*)event { [self neutral]; }
+          @end
+
+          @interface ArcadePad : UIView
+          - (instancetype)initWithHost:(UIView<TouchToolbar>*)host layout:(UIButton*)layout;
+          - (void)sync;
+          @end
+          @implementation ArcadePad {
+            __weak UIView<TouchToolbar>* _host;
+            __weak UIButton* _editor;
+            __weak UIView* _xbox;
+            UIButton* _switcher;
+            ArcadeSteering* _wheel;
+            NSArray<UIButton*>* _keys;
+            BOOL _race;
+          }
+          - (UIButton*)key:(NSString*)name action:(NSInteger)action {
+            UIButton* b=[UIButton buttonWithType:UIButtonTypeCustom];
+            b.tag=action;
+            [b setTitle:name forState:UIControlStateNormal];
+            b.titleLabel.font=[UIFont boldSystemFontOfSize:15];
+            b.titleLabel.adjustsFontSizeToFitWidth=YES;
+            [b addTarget:self action:@selector(press:) forControlEvents:UIControlEventTouchDown|UIControlEventTouchDragEnter];
+            [b addTarget:self action:@selector(releaseKey:) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel|UIControlEventTouchDragExit];
+            [self addSubview:b];
+            return b;
+          }
+          - (void)press:(UIButton*)button {
+            if (!_race || self.hidden || _editor.hidden || _xbox.hidden) return;
+            button.backgroundColor=[UIColor colorWithRed:.16 green:.55 blue:.86 alpha:.71];
+            [_host setAction:button.tag pressed:YES];
+          }
+          - (void)releaseKey:(UIButton*)button {
+            button.backgroundColor=[UIColor colorWithRed:.08 green:.11 blue:.16 alpha:.45];
+            [_host setAction:button.tag pressed:NO];
+          }
+          - (void)clearRace {
+            [_wheel cancelTrackingWithEvent:nil];
+            [_wheel neutral];
+            for (UIButton* b in _keys) {
+              [b cancelTrackingWithEvent:nil];
+              [self releaseKey:b];
+            }
+          }
+          - (void)resignActive:(NSNotification*)note {
+            if (_race) [self clearRace];
+          }
+          - (instancetype)initWithHost:(UIView<TouchToolbar>*)host layout:(UIButton*)layout {
+            if ((self=[super initWithFrame:host.bounds])) {
+              _host=host;
+              _editor=layout;
+              if (![host respondsToSelector:@selector(clearControls)] ||
+                  ![host respondsToSelector:@selector(moveStick:to:)] ||
+                  ![host respondsToSelector:@selector(setAction:pressed:)]) return nil;
+              NSMutableDictionary<NSString*,NSNumber*>* actions=[NSMutableDictionary new];
+              for (UIView* group in host.subviews) {
+                for (UIView* v in group.subviews) {
+                  if (![v isKindOfClass:UIButton.class]) continue;
+                  UIButton* b=(UIButton*)v;
+                  if (![[b actionsForTarget:host forControlEvent:UIControlEventTouchDown] containsObject:@"pressed:"]) continue;
+                  if (b.currentTitle) actions[b.currentTitle]=@(b.tag);
+                  _xbox=group;
+                }
+              }
+              NSArray<NSString*>* inputs=@[@"LT",@"RT",@"LB",@"RB",@"Y",@"Menu"];
+              for (NSString* input in inputs) if (!actions[input]) return nil;
+              NSArray<NSString*>* titles=@[@"BRAKE",@"GAS",@"Gear −",@"Gear +",@"Camera",@"Pause"];
+              NSMutableArray<UIButton*>* keys=[NSMutableArray new];
+              for (NSUInteger i=0;i<inputs.count;++i)
+                [keys addObject:[self key:titles[i] action:actions[inputs[i]].integerValue]];
+              _keys=[keys copy];
+              _wheel=[ArcadeSteering new];
+              __weak ArcadePad* weakPad=self;
+              _wheel.changed=^(CGFloat value){
+                ArcadePad* pad=weakPad;
+                if (pad && pad->_race)
+                  [pad->_host moveStick:SDL_GAMEPAD_AXIS_LEFTX to:CGPointMake(value,0)];
+              };
+              [self addSubview:_wheel];
+              _switcher=[UIButton buttonWithType:UIButtonTypeCustom];
+              _switcher.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+              [_switcher addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+              [self addSubview:_switcher];
+              for (UIView* view in self.subviews) {
+                view.layer.cornerRadius=10;
+                view.layer.borderWidth=1;
+                view.layer.borderColor=[UIColor colorWithWhite:1 alpha:.62].CGColor;
+                view.backgroundColor=[UIColor colorWithRed:.08 green:.11 blue:.16 alpha:.45];
+              }
+              _switcher.backgroundColor=[UIColor colorWithWhite:.045 alpha:.60];
+              self.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
+              [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(resignActive:)
+                    name:UIApplicationWillResignActiveNotification object:nil];
+              [host addSubview:self];
+              [self applyMode];
+              fprintf(stderr,"TouchToolbar: manual layout ready\n");
+            }
+            return self;
+          }
+          - (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
+            UIView* hit=[super hitTest:point withEvent:event];
+            return hit==self ? nil : hit;
+          }
+          - (void)applyMode {
+            // The host updates hidden on every hardware poll. Alpha keeps that signal intact.
+            _xbox.alpha=_race?0:1;
+            _editor.alpha=_race?0:1;
+            _wheel.hidden=!_race;
+            for (UIButton* b in _keys) b.hidden=!_race;
+            [_switcher setTitle:_race?@"Xbox":@"Model 2" forState:UIControlStateNormal];
+            _switcher.accessibilityLabel=_race?@"Switch to Xbox controls":@"Switch to Model 2 controls";
+            [self sync];
+            [self setNeedsLayout];
+          }
+          - (void)toggle {
+            if (_editor.hidden || _xbox.hidden || [_editor.currentTitle isEqualToString:@"Done"]) return;
+            if (_race) [self clearRace];
+            for (UIView* child in _xbox.subviews)
+              if ([child isKindOfClass:UIControl.class]) [(UIControl*)child cancelTrackingWithEvent:nil];
+            [_host clearControls];
+            SDL_UpdateJoysticks();
+            _race=!_race;
+            [self applyMode];
+          }
+          - (void)sync {
+            BOOL hide=!_editor || !_xbox || _editor.hidden || _xbox.hidden ||
+                      [_editor.currentTitle isEqualToString:@"Done"];
+            if (hide && !self.hidden && _race) [self clearRace];
+            self.hidden=hide;
+          }
+          - (void)layoutSubviews {
+            [super layoutSubviews];
+            CGRect safe=UIEdgeInsetsInsetRect(self.bounds,self.safeAreaInsets);
+            const auto l=race::layout(safe.size.width,safe.size.height,safe.size.width-252.);
+            auto place=[&](UIView* v,race::Rect r) {
+              v.frame=CGRectMake(safe.origin.x+r.x,safe.origin.y+r.y,r.w,r.h);
+            };
+            place(_switcher,l.toggle);
+            place(_wheel,l.steer);
+            place(_keys[0],l.brake);
+            place(_keys[1],l.gas);
+            place(_keys[2],l.down);
+            place(_keys[3],l.up);
+            place(_keys[4],l.camera);
+            place(_keys[5],l.pause);
+          }
+          @end
+          EOF
           cat > Overlay.mm <<'EOF'
           #import <UIKit/UIKit.h>
           #include <SDL3/SDL.h>
@@ -48,7 +281,13 @@ jobs:
 
           @protocol TouchToolbar
           - (void)closeSettings;
+          - (void)clearControls;
+          - (void)moveStick:(int)axis to:(CGPoint)value;
+          - (void)setAction:(NSInteger)action pressed:(BOOL)pressed;
           @end
+
+          #include "RaceLayout.h"
+          #include "RacePad.inc"
 
           #include <mach-o/dyld.h>
           #include <mach-o/loader.h>
@@ -195,6 +434,7 @@ jobs:
           extern "C" void UpdateTouchToolbar(SDL_Window* window) {
             if (!window || !NSThread.isMainThread) return;
             static __weak UIView<TouchToolbar>* overlay;
+            static __weak ArcadePad* pad;
             static __weak UIButton *layout, *gear;
             static __weak UISegmentedControl* mode;
             static const void* app = nullptr;
@@ -225,11 +465,18 @@ jobs:
                   Dl_info where{};
                   if (dladdr((const void*)[view methodForSelector:NSSelectorFromString(@"refresh")],&where))
                     app=where.dli_fbase;
-                  if (layout && gear && mode) fprintf(stderr,"TouchToolbar: attached\n");
+                  if (layout && gear && mode) {
+                    if (pad.superview!=overlay) {
+                      ArcadePad* attached=[[ArcadePad alloc] initWithHost:overlay layout:layout];
+                      pad=attached;
+                    }
+                    fprintf(stderr,"TouchToolbar: attached\n");
+                  }
                   break;
                 }
               }
               if (overlay.window && layout && gear && mode) {
+                [pad sync];
                 const BOOL hardware=layout.hidden;
                 const BOOL editing=[layout.currentTitle isEqualToString:@"Done"];
                 const BOOL hide=hardware || editing;
@@ -268,6 +515,7 @@ jobs:
           if grep -q LC_CODE_SIGNATURE commands.txt; then codesign --remove-signature "$lib"; fi
           strings "$lib" >strings.txt
           grep -F 'TouchToolbar: attached' strings.txt
+          grep -F 'manual layout ready' strings.txt
           grep -F 'IntroProfile' strings.txt
           otool -L "$lib"
           shasum -a 256 "$lib"
