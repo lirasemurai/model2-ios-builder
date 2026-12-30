@@ -18,11 +18,15 @@ jobs:
           set -eu
           cd "$RUNNER_TEMP"
           exec 3>&1 >fetch.log 2>&1
-          if ! test "$(gh api repos/lirasemurai/daytona-roms --jq '.private and .permissions.push')" = true; then
-            echo "Private build access unavailable" >&3
+          test -n "$GH_TOKEN" || { echo "Private build secret unavailable" >&3; exit 1; }
+          report_error() {
+            status=$(grep -Eo 'HTTP [0-9]{3}' fetch.log | tail -1 || true)
+            echo "$1 ${status:-unavailable}" >&3
             exit 1
-          fi
-          gh api repos/lirasemurai/daytona-roms/zipball/e0a16c344049ebe597c544be1285c934ce0b15c4 > inputs.zip
+          }
+          gh api repos/lirasemurai/daytona-roms --jq .private >private.txt || report_error "Private repository lookup"
+          test "$(cat private.txt)" = true || report_error "Repository privacy check"
+          gh api repos/lirasemurai/daytona-roms/zipball/e0a16c344049ebe597c544be1285c934ce0b15c4 > inputs.zip || report_error "Private input download"
           unzip -p inputs.zip '*/Model2-iOS.zip' > kit.zip
           unzip -p inputs.zip '*/Reborn.zip' > overlay.zip
           echo 'b2ea938fac90fca85b36a9484cdef2476e6bee7b2df33dea5a1a11e479e0f274  kit.zip' | shasum -a 256 -c -
