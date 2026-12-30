@@ -185,7 +185,7 @@ jobs:
                   _xbox=group;
                 }
               }
-              NSArray<NSString*>* inputs=@[@"LT",@"RT",@"LB",@"RB",@"Y",@"Menu"];
+              NSArray<NSString*>* inputs=@[@"LT",@"RT",@"RB",@"LB",@"Y",@"Menu"];
               for (NSString* input in inputs) if (!actions[input]) return nil;
               NSArray<NSString*>* titles=@[@"BRAKE",@"GAS",@"Gear −",@"Gear +",@"Camera",@"Pause"];
               NSMutableArray<UIButton*>* keys=[NSMutableArray new];
