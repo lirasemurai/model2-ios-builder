@@ -1,0 +1,212 @@
+name: iOS UI module
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build:
+    if: github.repository == 'lirasemurai/model2-ios-builder' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.repository.private == false
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - name: Verify iPhone toolchain
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          test -d "$xcode"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          command -v ninja || brew install ninja
+          xcrun --sdk iphoneos --show-sdk-version
+          cmake --version
+      - name: Compile the SDL3 iPhone UI module
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git clone --quiet --depth 1 --branch v0.13.1 https://github.com/rexglue/rexglue-sdk.git sdk
+          test "$(git -C sdk rev-parse HEAD)" = 0834472ee354e10b90555019c89a921dc14369f0
+          curl --retry 3 -fsSL "https://raw.githubusercontent.com/ibuhs/GRIDAutosportiOS/de7e208f91062b38fe50729f48fd3da52063438a/runtime-patches/0003-ios-metal-presentation.patch" -o ui.patch
+          echo '236c45f6c552ffcbb1d6b0baef2d85233c249e040ec5392cb5c6cb0ba3572111  ui.patch' | shasum -a 256 -c -
+          git -C sdk apply "$PWD/ui.patch"
+          curl --retry 3 -fsSL "https://raw.githubusercontent.com/ibuhs/GRIDAutosportiOS/de7e208f91062b38fe50729f48fd3da52063438a/runtime-patches/0007-sdl-display-pixel-density.patch" -o ui.patch
+          echo '5e2cf98b2411c12ad60fc550241e53588debe85296cd8e96ba65d96ca4983740  ui.patch' | shasum -a 256 -c -
+          git -C sdk apply "$PWD/ui.patch"
+          archive=rexglue-sdk-0.13.1-mac-arm64.zip
+          curl -fsSL --retry 3 "https://github.com/rexglue/rexglue-sdk/releases/download/v0.13.1/$archive" -o "$archive"
+          echo "95f16657b5299140a8aabea1524bca9f0f6a8df6d97a002842225e958ac03578  $archive" | shasum -a 256 -c -
+          unzip -q "$archive"
+          mv mac-arm64 rexglue-sdk
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/ibuhs/ac3ios/eca23a965b16f45653880ccbc67d4ef51798c2e0/toolchain.tar.gz -o runtime.tar.gz
+          echo "aa88899b26a2ab7b4d0903eca7628345b1282acc7dabdb5f81fb36a45a2f8713  runtime.tar.gz" | shasum -a 256 -c -
+          tar -xzf runtime.tar.gz
+          cat > Overlay.mm <<'EOF'
+          #import <UIKit/UIKit.h>
+          #include <SDL3/SDL.h>
+          #include <mach/mach.h>
+          #include <mach/arm/thread_status.h>
+          #include <dlfcn.h>
+          #include <cstring>
+          #include <cstdio>
+          #include <string>
+
+          @protocol TouchToolbar
+          - (void)closeSettings;
+          @end
+
+          namespace {
+          struct LaunchProfile {
+            thread_t guest = MACH_PORT_NULL;
+            Uint64 start = 0, lastSearch = 0, lastReport = 0, next = 0;
+            bool finished = false;
+            std::string samples;
+            void stop() {
+              if (guest != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), guest);
+              guest = MACH_PORT_NULL;
+              finished = true;
+            }
+            ~LaunchProfile() { stop(); }
+            void findGuest() {
+              thread_act_array_t list = nullptr;
+              mach_msg_type_number_t count = 0;
+              if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return;
+              for (mach_msg_type_number_t i=0; i<count; ++i) {
+                thread_extended_info_data_t info{};
+                mach_msg_type_number_t size = THREAD_EXTENDED_INFO_COUNT;
+                if (!guest && thread_info(list[i], THREAD_EXTENDED_INFO, thread_info_t(&info), &size)
+                    == KERN_SUCCESS && !strncmp(info.pth_name,"Main XThread",12)) {
+                  guest = list[i];
+                } else {
+                  mach_port_deallocate(mach_task_self(), list[i]);
+                }
+              }
+              vm_deallocate(mach_task_self(), vm_address_t(list), sizeof(thread_act_t)*count);
+            }
+            void tick(Uint64 now, const void* app) {
+              if (finished || now < next || !app) return;
+              if (!start) {
+                start=lastReport=now;
+                fprintf(stderr,"IntroProfile: sampling guest for up to 105 seconds\n");
+              }
+              next=now+41+(now%23);
+              if (!guest && (!lastSearch || now-lastSearch>=1000)) {
+                lastSearch=now;
+                findGuest();
+              }
+              if (guest) {
+                arm_thread_state64_t state{};
+                mach_msg_type_number_t size=ARM_THREAD_STATE64_COUNT;
+                if (thread_get_state(guest,ARM_THREAD_STATE64,thread_state_t(&state),&size)==KERN_SUCCESS) {
+                  // Only record offsets in our own app, never absolute addresses or other registers.
+                  uintptr_t pc=arm_thread_state64_get_pc(state);
+                  uintptr_t lr=arm_thread_state64_get_lr(state);
+                  char token[48]=" -";
+                  Dl_info where{};
+                  if (pc && dladdr(reinterpret_cast<const void*>(pc),&where) && where.dli_fbase==app) {
+                    snprintf(token,sizeof token," %lx",(unsigned long)(pc-reinterpret_cast<uintptr_t>(app)));
+                  } else if (lr && dladdr(reinterpret_cast<const void*>(lr),&where) && where.dli_fbase==app) {
+                    snprintf(token,sizeof token," r%lx",(unsigned long)(lr-reinterpret_cast<uintptr_t>(app)));
+                  }
+                  samples+=token;
+                } else {
+                  fprintf(stderr,"IntroProfile: guest sampling unavailable\n");
+                  stop();
+                  return;
+                }
+              }
+              if (now-lastReport>=5000 || now-start>=105000) {
+                fprintf(stderr,"IntroProfile +%llums:%s\n",(unsigned long long)(now-start),
+                        samples.empty() ? " no guest samples" : samples.c_str());
+                samples.clear();
+                lastReport=now;
+              }
+              if (now-start>=105000) stop();
+            }
+          };
+          }
+
+          // Called from the SDL UI pump. Bind once per window and use the app's own
+          // touch-layout visibility to track physical pads, excluding the virtual pad.
+          extern "C" void UpdateTouchToolbar(SDL_Window* window) {
+            if (!window || !NSThread.isMainThread) return;
+            static __weak UIView<TouchToolbar>* overlay;
+            static __weak UIButton *layout, *gear;
+            static __weak UISegmentedControl* mode;
+            static const void* app = nullptr;
+            static Uint64 check=0;
+            static LaunchProfile profile;
+            const Uint64 now=SDL_GetTicks();
+            if (now>=check) {
+              check=now+75;
+              if (!overlay.window || !layout || !gear || !mode) {
+                UIWindow* host=(__bridge UIWindow*)SDL_GetPointerProperty(
+                  SDL_GetWindowProperties(window),SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER,nullptr);
+                for (UIView* view in host.subviews) {
+                  if (![view respondsToSelector:@selector(closeSettings)] ||
+                      ![view respondsToSelector:NSSelectorFromString(@"updateTouchGamepad")]) continue;
+                  overlay=(UIView<TouchToolbar>*)view;
+                  layout=nil; gear=nil; mode=nil;
+                  for (UIView* child in view.subviews) {
+                    if ([child isKindOfClass:UIButton.class]) {
+                      UIButton* button=(UIButton*)child;
+                      if ([button.accessibilityLabel isEqualToString:@"Settings"]) gear=button;
+                      if ([[button actionsForTarget:view forControlEvent:UIControlEventTouchUpInside]
+                          containsObject:@"toggleLayoutEditor"]) layout=button;
+                    } else if ([child isKindOfClass:UISegmentedControl.class] &&
+                               [child.accessibilityLabel isEqualToString:@"Display mode"]) {
+                      mode=(UISegmentedControl*)child;
+                    }
+                  }
+                  Dl_info where{};
+                  if (dladdr((const void*)[view methodForSelector:NSSelectorFromString(@"refresh")],&where))
+                    app=where.dli_fbase;
+                  if (layout && gear && mode) fprintf(stderr,"TouchToolbar: attached\n");
+                  break;
+                }
+              }
+              if (overlay.window && layout && gear && mode) {
+                const BOOL hardware=layout.hidden;
+                const BOOL editing=[layout.currentTitle isEqualToString:@"Done"];
+                const BOOL hide=hardware || editing;
+                if (gear.hidden!=hide || mode.hidden!=hide) {
+                  if (hardware) [overlay closeSettings];
+                  gear.hidden=hide;
+                  mode.hidden=hide;
+                  fprintf(stderr,"TouchToolbar: settings and Fit/Fill %s\n",hide?"hidden":"restored");
+                }
+              }
+            }
+            if (overlay.window) profile.tick(now,app);
+          }
+          EOF
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('sdk/src/ui/sdl3/sdl3_ui_driver.cpp')
+          s=p.read_text()
+          a="namespace rex::ui::sdl3 {"
+          b="  s.listener = nullptr;\n  return !s.quit_requested;"
+          assert s.count(a)==s.count(b)==1
+          p.write_text(s.replace(a,'extern "C" void UpdateTouchToolbar(SDL_Window*);\n'+a).replace(b,'  UpdateTouchToolbar(s.window);\n'+b))
+          PY
+          sed 's/"mac-arm64"/"ios-arm64"/g' rexglue-sdk/include/rex/version.h >sdk/include/rex/version.h
+          grep '^    <' sdk/cmake/rex_pch.cmake | sed 's/^    /#include /' >Common.h
+          mkdir out
+          lib=out/librexui-sdl3.dylib
+          flags=(-arch arm64 -miphoneos-version-min=26.0 -std=c++23 -O2 -fno-char8_t -fexperimental-library -fvisibility=hidden -fvisibility-inlines-hidden -DNDEBUG -DREX_PHYSICAL_OFFSET_IN_CODE=1 '-DREXGLUE_BUILD_CONFIG="Release"' -Isdk/include -Isdk/src -Irexglue-sdk/include)
+          xcrun -sdk iphoneos clang++ "${flags[@]}" -fobjc-arc -c Overlay.mm -o Overlay.o
+          xcrun -sdk iphoneos clang++ "${flags[@]}" -include Common.h -dynamiclib -Wl,-install_name,@rpath/librexui-sdl3.dylib -Wl,-rpath,@loader_path \
+            sdk/src/ui/sdl3/{displays,file_dialog,message_box,message_box_posix,sdl3_ui_driver,sdl_virtual_key}.cpp \
+            sdk/cmake/rexglue_host_alloc_stub.cpp Overlay.o rexglue-source/out/ios-arm64/{librexbase,libSDL3.0}.dylib \
+            -framework CoreFoundation -framework Foundation -framework UIKit -lobjc -o "$lib"
+          cp -R licenses out/
+          otool -l "$lib" >commands.txt
+          if grep -q LC_CODE_SIGNATURE commands.txt; then codesign --remove-signature "$lib"; fi
+          strings "$lib" >strings.txt
+          grep -F 'TouchToolbar: attached' strings.txt
+          grep -F 'IntroProfile' strings.txt
+          otool -L "$lib"
+          shasum -a 256 "$lib"
+
+      - name: Export UI module and licenses
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ui
+          path: ${{ runner.temp }}/out/
+          retention-days: 1
+          if-no-files-found: error
