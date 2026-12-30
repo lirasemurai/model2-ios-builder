@@ -1,20 +1,23 @@
-name: Model 2 Reborn iPhone
+name: Model 2 Reborn Metal check
 on:
   workflow_dispatch:
-permissions: {}
+permissions:
+  contents: read
 jobs:
   build:
     if: github.repository == 'lirasemurai/model2-ios-builder' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.repository.private == false
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
-      - name: Check Xcode and private build access
-        env:
-          GH_TOKEN: ${{ secrets.MODEL2_PRIVATE_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile the public Reborn polygon shader for iPhone
         run: |
           set -eu
-          xcrun --sdk iphoneos --show-sdk-version
-          if ! test "$(gh api repos/lirasemurai/daytona-roms --jq '.private and .permissions.push' 2>/dev/null)" = true; then
-            echo "Private build access unavailable"
-            exit 1
-          fi
+          curl --retry 3 -fsSL "https://raw.githubusercontent.com/yodo113/Daytona-Reborn-Beta/e2a800b6bb1ae125eed2b4476742e2c72390cdf9/src/app/gpu/shaders_gen.h" -o shaders_gen.h
+          python3 check-reborn.py
+          export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+          xcrun --sdk iphoneos metal -std=ios-metal2.4 -c iphone.metal -o iphone.air
+          xcrun --sdk iphoneos metallib iphone.air -o iphone.metallib
+          test -s iphone.metallib
