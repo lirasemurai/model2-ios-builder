@@ -43,7 +43,7 @@ jobs:
 
           namespace race {
           struct Rect { double x, y, w, h; };
-          struct Layout { Rect steer, brake, gas, down, up, camera, pause, toggle; };
+          struct Layout { Rect steer, brake, gas, down, up, pause, toggle, direct[4]; };
           // Coordinates relative to the safe landscape area. Use Model 2's 800x360
           // design, with enough room for the original toolbar and performance readout.
           inline Layout layout(double w, double h, double editorX) {
@@ -52,11 +52,17 @@ jobs:
             const double y=h-ph-8*u, gy=y-bh-8*u;
             const double gas=w*.98-pw, brake=gas-pw-w*.02;
             const double tx=editorX-88.;
-            const double topX=std::max(8., std::min(132.,tx-152.));
+            const double topX=tx>=202 ? 130. : 8.;
             const double topY=topX<130 ? 100. : 8.;
+            const double key=std::clamp(50*u,44.,62.);
+            const double step=key+4.;
+            const double dx=brake-2*key-4.-std::min(w*.02,20.);
+            const double dy=h-8*u-key-step;
             return {{w*.02,y,w*.34,ph},{brake,y,pw,ph},{gas,y,pw,ph},
                     {brake,gy,pw,bh},{gas,gy,pw,bh},
-                    {topX,topY,72,44},{topX+76,topY,64,44},{tx,8,80,44}};
+                    {topX,topY,64,44},{tx,8,80,44},
+                    {{dx,dy+step,key,key},{dx+step,dy,key,key},
+                     {dx-step,dy,key,key},{dx,dy-step,key,key}}};
           }
           inline double steer(double x, double width) {
             if (width <= 0.) return 0.;
@@ -185,13 +191,20 @@ jobs:
                   _xbox=group;
                 }
               }
-              NSArray<NSString*>* inputs=@[@"LT",@"RT",@"RB",@"LB",@"Y",@"Menu"];
+              NSArray<NSString*>* inputs=@[@"LT",@"RT",@"RB",@"LB",@"Menu",@"A",@"B",@"X",@"Y"];
               for (NSString* input in inputs) if (!actions[input]) return nil;
-              NSArray<NSString*>* titles=@[@"BRAKE",@"GAS",@"Gear −",@"Gear +",@"Camera",@"Pause"];
+              NSArray<NSString*>* titles=@[@"BRAKE",@"GAS",@"Gear −",@"Gear +",@"Pause",@"A",@"B",@"X",@"Y"];
               NSMutableArray<UIButton*>* keys=[NSMutableArray new];
               for (NSUInteger i=0;i<inputs.count;++i)
                 [keys addObject:[self key:titles[i] action:actions[inputs[i]].integerValue]];
               _keys=[keys copy];
+              NSArray<UIColor*>* colors=@[UIColor.systemGreenColor,UIColor.systemRedColor,
+                                         UIColor.systemBlueColor,UIColor.systemYellowColor];
+              for (int i=0;i<4;i++) {
+                UIButton* key=_keys[i+5];
+                [key setTitleColor:colors[i] forState:UIControlStateNormal];
+                key.titleLabel.font=[UIFont boldSystemFontOfSize:20];
+              }
               _wheel=[ArcadeSteering new];
               __weak ArcadePad* weakPad=self;
               _wheel.changed=^(CGFloat value){
@@ -264,8 +277,12 @@ jobs:
             place(_keys[1],l.gas);
             place(_keys[2],l.down);
             place(_keys[3],l.up);
-            place(_keys[4],l.camera);
-            place(_keys[5],l.pause);
+            place(_keys[4],l.pause);
+            for (int i=0;i<4;i++) {
+              UIButton* key=_keys[i+5];
+              place(key,l.direct[i]);
+              key.layer.cornerRadius=l.direct[i].w/2;
+            }
           }
           @end
           EOF
