@@ -25,9 +25,9 @@ jobs:
           cd "$RUNNER_TEMP"
           exec >fetch.log 2>&1
           test "$(gh api repos/lirasemurai/daytona-roms --jq .private)" = true
-          gh api repos/lirasemurai/daytona-roms/zipball/aa0c0ea84a77edfdb3fd05ae4d4d8e612b810b64 > inputs.zip
+          gh api repos/lirasemurai/daytona-roms/zipball/6f606369bd11a7654485c3c8e9d8f0cd893da5e8 > inputs.zip
           unzip -p inputs.zip '*/device.zip' > kit.zip
-          echo 'd18f5273d09b00bce083da6424f4ae026b04de193c2468570665583c87b9e5fd  kit.zip' | shasum -a 256 -c -
+          echo 'aa26555e74b279f8239276413e7795404f795882647297e3338d22cc08abdbe2  kit.zip' | shasum -a 256 -c -
           unzip -q kit.zip
 
       - name: Verify iOS toolchain dependencies
