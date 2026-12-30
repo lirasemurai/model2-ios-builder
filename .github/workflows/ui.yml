@@ -50,73 +50,142 @@ jobs:
           - (void)closeSettings;
           @end
 
+          #include <mach-o/dyld.h>
+          #include <mach-o/loader.h>
+          #include <ptrauth.h>
+
           namespace {
-          struct LaunchProfile {
-            thread_t guest = MACH_PORT_NULL;
-            Uint64 start = 0, lastSearch = 0, lastReport = 0, next = 0;
-            bool finished = false;
-            std::string samples;
-            void stop() {
-              if (guest != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), guest);
-              guest = MACH_PORT_NULL;
-              finished = true;
-            }
-            ~LaunchProfile() { stop(); }
-            void findGuest() {
-              thread_act_array_t list = nullptr;
-              mach_msg_type_number_t count = 0;
-              if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return;
-              for (mach_msg_type_number_t i=0; i<count; ++i) {
-                thread_extended_info_data_t info{};
-                mach_msg_type_number_t size = THREAD_EXTENDED_INFO_COUNT;
-                if (!guest && thread_info(list[i], THREAD_EXTENDED_INFO, thread_info_t(&info), &size)
-                    == KERN_SUCCESS && !strncmp(info.pth_name,"Main XThread",12)) {
-                  guest = list[i];
-                } else {
-                  mach_port_deallocate(mach_task_self(), list[i]);
-                }
-              }
-              vm_deallocate(mach_task_self(), vm_address_t(list), sizeof(thread_act_t)*count);
-            }
-            void tick(Uint64 now, const void* app) {
-              if (finished || now < next || !app) return;
-              if (!start) {
-                start=lastReport=now;
-                fprintf(stderr,"IntroProfile: sampling guest for up to 105 seconds\n");
-              }
-              next=now+41+(now%23);
-              if (!guest && (!lastSearch || now-lastSearch>=1000)) {
-                lastSearch=now;
-                findGuest();
-              }
-              if (guest) {
-                arm_thread_state64_t state{};
-                mach_msg_type_number_t size=ARM_THREAD_STATE64_COUNT;
-                if (thread_get_state(guest,ARM_THREAD_STATE64,thread_state_t(&state),&size)==KERN_SUCCESS) {
-                  // Only record offsets in our own app, never absolute addresses or other registers.
-                  uintptr_t pc=arm_thread_state64_get_pc(state);
-                  uintptr_t lr=arm_thread_state64_get_lr(state);
-                  char token[48]=" -";
-                  Dl_info where{};
-                  if (pc && dladdr(reinterpret_cast<const void*>(pc),&where) && where.dli_fbase==app) {
-                    snprintf(token,sizeof token," %lx",(unsigned long)(pc-reinterpret_cast<uintptr_t>(app)));
-                  } else if (lr && dladdr(reinterpret_cast<const void*>(lr),&where) && where.dli_fbase==app) {
-                    snprintf(token,sizeof token," r%lx",(unsigned long)(lr-reinterpret_cast<uintptr_t>(app)));
-                  }
-                  samples+=token;
-                } else {
-                  fprintf(stderr,"IntroProfile: guest sampling unavailable\n");
-                  stop();
+          // Record only offsets within the app and renderer. Limit reads to a short,
+          // increasing chain of frame records in the sampled thread's active stack.
+          struct ImageRange {
+            uintptr_t base=0, end=0;
+            void setup(const void *image) {
+              if (!image || base) return;
+              auto header=static_cast<const mach_header_64*>(image);
+              if (header->magic!=MH_MAGIC_64) return;
+              auto command=reinterpret_cast<const uint8_t*>(header+1);
+              for (uint32_t i=0;i<header->ncmds;++i) {
+                auto seg=reinterpret_cast<const segment_command_64*>(command);
+                if (seg->cmd==LC_SEGMENT_64 && !strncmp(seg->segname,"__TEXT",16)) {
+                  base=reinterpret_cast<uintptr_t>(image);
+                  end=base+seg->vmsize;
                   return;
                 }
+                command+=seg->cmdsize;
               }
-              if (now-lastReport>=5000 || now-start>=105000) {
-                fprintf(stderr,"IntroProfile +%llums:%s\n",(unsigned long long)(now-start),
-                        samples.empty() ? " no guest samples" : samples.c_str());
-                samples.clear();
+            }
+            bool contains(uintptr_t ip) const { return ip>=base && ip<end; }
+          };
+          struct Sampler {
+            const char* name;
+            const char* label;
+            thread_t port=MACH_PORT_NULL;
+            ImageRange image;
+            std::string samples;
+            void stop() {
+              if (port) mach_port_deallocate(mach_task_self(),port);
+              port=MACH_PORT_NULL;
+            }
+            ~Sampler() { stop(); }
+            void collect() {
+              if (!port || !image.base) return;
+              arm_thread_state64_t state{};
+              mach_msg_type_number_t size=ARM_THREAD_STATE64_COUNT;
+              if (thread_get_state(port,ARM_THREAD_STATE64,thread_state_t(&state),&size)!=KERN_SUCCESS) {
+                stop();
+                return;
+              }
+              const uintptr_t pc=arm_thread_state64_get_pc(state);
+              const uintptr_t lr=arm_thread_state64_get_lr(state);
+              uintptr_t fp=arm_thread_state64_get_fp(state);
+              uintptr_t prev=arm_thread_state64_get_sp(state);
+              const uintptr_t limit=prev+256*1024;
+              char token[128]="";
+              size_t used=0;
+              auto add=[&](uintptr_t address,bool ret) {
+                if (!image.contains(address) || used+20>=sizeof token) return;
+                used+=snprintf(token+used,sizeof token-used,"%c%s%lx",used?'/':' ',ret?"r":"",
+                               (unsigned long)(address-image.base));
+              };
+              add(pc,false);
+              if (!used) add(lr,true);
+              for (int i=0;i<6 && fp>=prev && fp<limit && !(fp&15);++i) {
+                struct Frame { uintptr_t parent, link; } f{};
+                vm_size_t bytes=0;
+                if (vm_read_overwrite(mach_task_self(),fp,sizeof f,(vm_address_t)&f,&bytes)
+                    !=KERN_SUCCESS || bytes!=sizeof f) break;
+                auto link=(uintptr_t)ptrauth_strip((void*)f.link,ptrauth_key_return_address);
+                if (i || link!=lr || image.contains(pc)) add(link,true);
+                prev=fp+sizeof f;
+                fp=f.parent;
+              }
+              samples+=used?token:" -";
+            }
+            void report(Uint64 elapsed) {
+              fprintf(stderr,"%s +%llums:%s\n",label,(unsigned long long)elapsed,
+                      samples.empty()?" no samples":samples.c_str());
+              samples.clear();
+            }
+          };
+          struct LaunchProfile {
+            Sampler guest{"Main XThread","IntroProfile"},worker{"GPU Commands","WorkerProfile"};
+            Uint64 start=0,lastSearch=0,lastReport=0,next=0;
+            bool finished=false;
+            void findThreads() {
+              if (!worker.image.base) {
+                for (uint32_t i=0;i<_dyld_image_count();++i) {
+                  const char* path=_dyld_get_image_name(i);
+                  if (path && strstr(path,"/librexgpu-xenos-metal.dylib")) {
+                    worker.image.setup(_dyld_get_image_header(i));
+                    break;
+                  }
+                }
+              }
+              thread_act_array_t list=nullptr;
+              mach_msg_type_number_t count=0;
+              if (task_threads(mach_task_self(),&list,&count)!=KERN_SUCCESS) return;
+              for (mach_msg_type_number_t i=0;i<count;++i) {
+                thread_extended_info_data_t info{};
+                mach_msg_type_number_t size=THREAD_EXTENDED_INFO_COUNT;
+                bool kept=false;
+                if (thread_info(list[i],THREAD_EXTENDED_INFO,thread_info_t(&info),&size)==KERN_SUCCESS) {
+                  for (auto *s : {&guest,&worker}) {
+                    if (!s->port && !strncmp(info.pth_name,s->name,strlen(s->name))) {
+                      s->port=list[i];
+                      kept=true;
+                      break;
+                    }
+                  }
+                }
+                if (!kept) mach_port_deallocate(mach_task_self(),list[i]);
+              }
+              vm_deallocate(mach_task_self(),vm_address_t(list),sizeof(thread_act_t)*count);
+            }
+            void tick(Uint64 now,const void* app) {
+              if (finished || now<next || !app) return;
+              if (!start) {
+                start=lastReport=now;
+                guest.image.setup(app);
+                fprintf(stderr,"IntroProfile: sampling game and command worker for 90 s\n");
+              }
+              next=now+41+(now%23);
+              if ((!guest.port || !worker.port || !worker.image.base) &&
+                  (!lastSearch || now-lastSearch>=1000)) {
+                lastSearch=now;
+                findThreads();
+              }
+              guest.collect();
+              worker.collect();
+              if (now-lastReport>=5000 || now-start>=90000) {
+                guest.report(now-start);
+                worker.report(now-start);
                 lastReport=now;
               }
-              if (now-start>=105000) stop();
+              if (now-start>=90000) {
+                worker.stop();
+                guest.stop();
+                finished=true;
+              }
             }
           };
           }
