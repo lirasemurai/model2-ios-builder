@@ -17,17 +17,21 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           cmake --version
       - name: Load verified private inputs
+        id: inputs
         env:
           GH_TOKEN: ${{ secrets.MODEL2_PRIVATE_TOKEN }}
         run: |
           set -eu
           test -n "$GH_TOKEN" || { echo "Private access is not configured"; exit 1; }
           cd "$RUNNER_TEMP"
-          exec >fetch.log 2>&1
-          test "$(gh api repos/lirasemurai/daytona-roms --jq .private)" = true
-          gh api repos/lirasemurai/daytona-roms/zipball/6f606369bd11a7654485c3c8e9d8f0cd893da5e8 > inputs.zip
+          exec 3>&1 >fetch.log 2>&1
+          if ! test "$(gh api repos/lirasemurai/daytona-roms --jq .private)" = true; then
+            echo "Private input repository unavailable" > /dev/fd/3
+            exit 1
+          fi
+          gh api repos/lirasemurai/daytona-roms/zipball/6f6baa70610cd761634e434c1fca50baceb66706 > inputs.zip
           unzip -p inputs.zip '*/device.zip' > kit.zip
-          echo 'aa26555e74b279f8239276413e7795404f795882647297e3338d22cc08abdbe2  kit.zip' | shasum -a 256 -c -
+          echo 'b95195510772edfdb290041c186b46d9140a968927c9d724d2596d8c18286b7b  kit.zip' | shasum -a 256 -c -
           unzip -q kit.zip
 
       - name: Verify iOS toolchain dependencies
@@ -43,7 +47,7 @@ jobs:
           cd "$RUNNER_TEMP"
           python3 ci/package.py >>compile.log 2>&1
       - name: Deliver private results
-        if: success() || failure()
+        if: always() && steps.inputs.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.MODEL2_PRIVATE_TOKEN }}
         run: |
