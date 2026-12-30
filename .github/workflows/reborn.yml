@@ -1,23 +1,49 @@
-name: Model 2 Reborn Metal check
+name: Model 2 Reborn iPhone
 on:
   workflow_dispatch:
-permissions:
-  contents: read
+permissions: {}
 jobs:
   build:
     if: github.repository == 'lirasemurai/model2-ios-builder' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.repository.private == false
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Compile the public Reborn polygon shader for iPhone
+      - name: Check Xcode
+        run: xcrun --sdk iphoneos --show-sdk-version
+      - name: Load verified private build inputs
+        id: inputs
+        env:
+          GH_TOKEN: ${{ secrets.MODEL2_PRIVATE_TOKEN }}
         run: |
           set -eu
-          curl --retry 3 -fsSL "https://raw.githubusercontent.com/yodo113/Daytona-Reborn-Beta/e2a800b6bb1ae125eed2b4476742e2c72390cdf9/src/app/gpu/shaders_gen.h" -o shaders_gen.h
-          python3 check-reborn.py
-          export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
-          xcrun --sdk iphoneos metal -std=ios-metal2.4 -c iphone.metal -o iphone.air
-          xcrun --sdk iphoneos metallib iphone.air -o iphone.metallib
-          test -s iphone.metallib
+          cd "$RUNNER_TEMP"
+          exec 3>&1 >fetch.log 2>&1
+          if ! test "$(gh api repos/lirasemurai/daytona-roms --jq '.private and .permissions.push')" = true; then
+            echo "Private build access unavailable" >&3
+            exit 1
+          fi
+          gh api repos/lirasemurai/daytona-roms/zipball/e0a16c344049ebe597c544be1285c934ce0b15c4 > inputs.zip
+          unzip -p inputs.zip '*/Model2-iOS.zip' > kit.zip
+          unzip -p inputs.zip '*/Reborn.zip' > overlay.zip
+          echo 'b2ea938fac90fca85b36a9484cdef2476e6bee7b2df33dea5a1a11e479e0f274  kit.zip' | shasum -a 256 -c -
+          echo 'f782b4b64db6e9cd6b9828d2326c3d9070cd5eddf80343f59bca513018392051  overlay.zip' | shasum -a 256 -c -
+          unzip -q kit.zip
+          unzip -oq overlay.zip
+      - name: Build and verify iPhone app
+        run: |
+          cd "$RUNNER_TEMP/Model2-iOS"
+          bash Build.command > "$RUNNER_TEMP/compile.log" 2>&1
+      - name: Store private result
+        if: always() && steps.inputs.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.MODEL2_PRIVATE_TOKEN }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          exec >deliver.log 2>&1
+          repo=lirasemurai/daytona-roms
+          test "$(gh api "repos/$repo" --jq .private)" = true
+          files=(compile.log)
+          if test -s Model2-iOS/daytona-unsigned.ipa; then files+=(Model2-iOS/daytona-unsigned.ipa); fi
+          gh release create "reborn-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -R "$repo" --draft --title "Reborn iPhone $GITHUB_RUN_ID" --notes "Private build results" "${files[@]}"
+          test "${#files[@]}" = 2
