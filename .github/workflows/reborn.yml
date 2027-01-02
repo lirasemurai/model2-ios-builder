@@ -26,13 +26,18 @@ jobs:
           }
           gh api repos/lirasemurai/daytona-roms --jq .private >private.txt || report_error "Private repository lookup"
           test "$(cat private.txt)" = true || report_error "Repository privacy check"
-          gh api repos/lirasemurai/daytona-roms/zipball/e0a16c344049ebe597c544be1285c934ce0b15c4 > inputs.zip || report_error "Private input download"
+          gh api repos/lirasemurai/daytona-roms/zipball/de7c41cb6a02eddffdfc6f702fb4a38148c08cb8 > inputs.zip || report_error "Private input download"
           unzip -p inputs.zip '*/Model2-iOS.zip' > kit.zip
           unzip -p inputs.zip '*/Reborn.zip' > overlay.zip
           echo 'b2ea938fac90fca85b36a9484cdef2476e6bee7b2df33dea5a1a11e479e0f274  kit.zip' | shasum -a 256 -c -
           echo 'f782b4b64db6e9cd6b9828d2326c3d9070cd5eddf80343f59bca513018392051  overlay.zip' | shasum -a 256 -c -
           unzip -q kit.zip
           unzip -oq overlay.zip
+          unzip -p inputs.zip '*/V2.sha256' > V2.sha256
+          echo '1a9842c0bb96364aa01d82ee6202d7be3435c2068a167e5c712ef3b4864b174d  V2.sha256' | shasum -a 256 -c -
+          unzip -q inputs.zip '*/V2/Model2-iOS/*' -d patch
+          cp -R patch/*/V2/Model2-iOS/. Model2-iOS/
+          shasum -a 256 -c V2.sha256
       - name: Build and verify iPhone app
         run: |
           cd "$RUNNER_TEMP/Model2-iOS"
@@ -49,5 +54,7 @@ jobs:
           test "$(gh api "repos/$repo" --jq .private)" = true
           files=(compile.log)
           if test -s Model2-iOS/daytona-unsigned.ipa; then files+=(Model2-iOS/daytona-unsigned.ipa); fi
-          gh release create "reborn-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -R "$repo" --draft --title "Reborn iPhone $GITHUB_RUN_ID" --notes "Private build results" "${files[@]}"
+          gh release create "reborn-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -R "$repo" --draft --title "Reborn A15 V2 $GITHUB_RUN_ID" --notes "Private build results" "${files[@]}"
           test "${#files[@]}" = 2
+          expected="sha256:$(shasum -a 256 Model2-iOS/daytona-unsigned.ipa | cut -d ' ' -f1)"
+          gh api "repos/$repo/releases" --paginate --jq ".[] | select(.tag_name == \"reborn-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT\") | .assets[].digest" | grep -Fx "$expected"
